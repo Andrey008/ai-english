@@ -10,6 +10,12 @@ next to it pushes the Mac into swap and turns 1.5s replies into 20-30s).
 It also lists the processes using the most memory, for information only;
 it never kills anything except the server it controls.
 
+Mode (EPIC-11, ADR-0019): English or Психология. Switching restarts the
+server with that mode's config (`AI_ENGLISH_CONFIG_FILE`), since the modes
+load different things (STT language, XTTS voices, their own DB). It is
+refused while a conversation is running. The choice is remembered in
+`server/logs/menubar_mode`.
+
 `scripts/install_menubar.sh` registers it as a login item (LaunchAgent).
 """
 from __future__ import annotations
@@ -28,7 +34,7 @@ import rumps
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SERVER_DIR))
-from app.config import load_config  # noqa: E402
+from app.config import DEFAULT_CONFIG_PATH, load_config  # noqa: E402
 
 HOST, PORT = "0.0.0.0", 8000
 HEALTH_URL = f"http://127.0.0.1:{PORT}/healthz"
@@ -39,6 +45,26 @@ REFRESH_S = 3.0
 STOP_GRACE_S = 15.0
 # Processes above this resident size show up under "Memory".
 BIG_PROCESS_BYTES = 1_000_000_000
+
+MODES = {  # mode -> (menu label, config file)
+    "english": ("English", DEFAULT_CONFIG_PATH),
+    "psychology": ("Психология", DEFAULT_CONFIG_PATH.parent / "psychology.yaml"),
+}
+MODE_FILE = LOG_DIR / "menubar_mode"
+
+
+def saved_mode() -> str:
+    try:
+        mode = MODE_FILE.read_text().strip()
+    except OSError:
+        return "english"
+    return mode if mode in MODES else "english"
+
+
+def save_mode(mode: str) -> None:
+    LOG_DIR.mkdir(exist_ok=True)
+    MODE_FILE.write_text(mode)
+
 
 ICONS = {"stopped": "⚪", "starting": "🟡", "warming": "🟡", "ready": "🟢", "error": "🔴"}
 
@@ -55,8 +81,8 @@ def gb(n: float) -> str:
     return f"{n / 1e9:.1f} GB"
 
 
-def our_models() -> set[str]:
-    llm = load_config().get("llm", {})
+def our_models(mode: str = "english") -> set[str]:
+    llm = load_config(MODES[mode][1]).get("llm", {})
     return {m for m in (llm.get("model"), llm.get("learning_layer_model")) if m}
 
 
@@ -77,11 +103,13 @@ def ollama_unload(name: str) -> None:
     httpx.post(f"{OLLAMA_URL}/api/generate", json={"model": name, "keep_alive": 0}, timeout=30.0)
 
 
-def server_healthy() -> bool:
+def server_health() -> dict | None:
+    """/healthz of the running server (mode, session_active), None if down."""
     try:
-        return httpx.get(HEALTH_URL, timeout=0.5).status_code == 200
+        resp = httpx.get(HEALTH_URL, timeout=0.5)
+        return resp.json() if resp.status_code == 200 else None
     except Exception:
-        return False
+        return None
 
 
 def find_server_pids() -> list[int]:
@@ -111,6 +139,8 @@ class ServerApp(rumps.App):
         self.log_file = None
         self.state = "stopped"
         self.busy = False  # a start/stop is in progress on a worker thread
+        self.mode = saved_mode()
+        self.running_mode: str | None = None  # what the live server reports
 
         self.status_item = rumps.MenuItem("Server: stopped")
         self.model_item = rumps.MenuItem("Model: —")
@@ -120,10 +150,16 @@ class ServerApp(rumps.App):
         self.free_item = rumps.MenuItem("Unload other models before start", callback=self.on_toggle_free)
         self.free_item.state = 1
         self.unload_item = rumps.MenuItem("Unload other models now", callback=self.on_unload_now)
+        self.mode_menu = rumps.MenuItem("Mode")
+        self.mode_items = {}
+        for mode, (label, _) in MODES.items():
+            item = rumps.MenuItem(label, callback=lambda _, m=mode: self.on_mode(m))
+            self.mode_items[mode] = item
+            self.mode_menu.add(item)
         self.memory_menu = rumps.MenuItem("Memory")
         self.memory_menu.add(rumps.MenuItem("…"))
         self.menu = [
-            self.status_item, self.model_item, None,
+            self.status_item, self.model_item, self.mode_menu, None,
             self.start_item, self.stop_item, self.restart_item, None,
             self.free_item, self.unload_item, self.memory_menu, None,
             rumps.MenuItem("Open log", callback=self.on_open_log),
@@ -137,8 +173,10 @@ class ServerApp(rumps.App):
 
     def refresh(self, _):
         loaded = ollama_loaded()
-        wanted = our_models()
-        healthy = server_healthy()
+        wanted = our_models(self.mode)
+        health = server_health()
+        healthy = health is not None
+        self.running_mode = health.get("mode", "english") if health else None
         running = bool(self.proc and self.proc.poll() is None) or bool(find_server_pids())
         ours_loaded = loaded is not None and any(_same_model(m["name"], w) for m in loaded for w in wanted)
 
@@ -160,6 +198,10 @@ class ServerApp(rumps.App):
             "ready": "Server: ready",
             "error": f"Server: exited with code {self.proc.returncode if self.proc else '?'} (see log)",
         }[self.state] + (" (started from a terminal)" if external else "")
+        shown = self.running_mode or self.mode
+        self.mode_menu.title = f"Mode: {MODES.get(shown, (shown,))[0]}"
+        for mode, item in self.mode_items.items():
+            item.state = 1 if mode == self.mode else 0
 
         if loaded is None:
             self.model_item.title = "Ollama: not running"
@@ -201,7 +243,7 @@ class ServerApp(rumps.App):
         threading.Thread(target=run, daemon=True).start()
 
     def _unload_others(self) -> list[str]:
-        wanted = our_models()
+        wanted = our_models(self.mode)
         unloaded = []
         for m in ollama_loaded() or []:
             if not any(_same_model(m["name"], w) for w in wanted):
@@ -217,9 +259,10 @@ class ServerApp(rumps.App):
         if LOG_PATH.exists():
             LOG_PATH.replace(LOG_DIR / "server.prev.log")
         self.log_file = LOG_PATH.open("ab", buffering=0)
+        env = {**os.environ, "AI_ENGLISH_CONFIG_FILE": str(MODES[self.mode][1])}
         self.proc = subprocess.Popen(
             ["caffeinate", "-i", sys.executable, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(PORT)],
-            cwd=SERVER_DIR, stdout=self.log_file, stderr=subprocess.STDOUT,
+            cwd=SERVER_DIR, env=env, stdout=self.log_file, stderr=subprocess.STDOUT,
             start_new_session=True,  # own process group: Stop reaches whisper-server too
         )
 
@@ -253,6 +296,26 @@ class ServerApp(rumps.App):
 
     def on_restart(self, _):
         self._in_background("starting", lambda: (self._stop(), self._start()))
+
+    def on_mode(self, mode: str):
+        if mode == self.mode or self.busy:
+            return
+        health = server_health()
+        if health and health.get("session_active"):
+            notify("Mode not switched", "A conversation is running — end it first.")
+            return
+        running = bool(self.proc and self.proc.poll() is None) or bool(find_server_pids())
+        if running and rumps.alert(
+            title=f"Switch to {MODES[mode][0]}?",
+            message="The server restarts with the other mode (about 30-60 s).",
+            ok="Switch", cancel="Cancel",
+        ) != 1:
+            return
+        self.mode = mode
+        save_mode(mode)
+        if running:
+            self.on_restart(None)
+        self.refresh(None)
 
     def on_toggle_free(self, item):
         item.state = 0 if item.state else 1

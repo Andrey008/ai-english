@@ -130,7 +130,9 @@ def create_app() -> FastAPI:
     @app.get("/healthz")
     async def healthz() -> dict:
         logger.info("healthz_check")
-        return {"status": "ok", "mode": mode}
+        # session_active: the menu-bar app won't switch modes mid-conversation.
+        return {"status": "ok", "mode": mode,
+                "session_active": app.state.session_registry.held_session_id is not None}
 
     @app.get("/auth/me")
     async def auth_me(request: Request) -> dict:

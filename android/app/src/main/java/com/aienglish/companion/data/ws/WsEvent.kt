@@ -62,3 +62,11 @@ enum class SessionPhase { PREPARING, LISTENING, PROCESSING, SPEAKING }
 data class PrepareInfo(val expectedS: Double, val modelLoading: Boolean, val startedAtMs: Long)
 
 enum class BoundaryPhase { START, END }
+
+/** A psychology consultation's clock (EPIC-11): `session_ready.consultation`
+ * and `consultation_time`. The countdown runs on the phone from
+ * [elapsedS] at [receivedAtMs]; [phase] is `running`, `wrap_up` or `over`. */
+data class ConsultationTime(val limitS: Int, val elapsedS: Int, val phase: String, val receivedAtMs: Long) {
+    fun remainingS(nowMs: Long): Int =
+        (limitS - elapsedS - ((nowMs - receivedAtMs) / 1000).toInt()).coerceAtLeast(0)
+}

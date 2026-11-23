@@ -21,7 +21,7 @@ def _app(monkeypatch, tmp_path, name: str):
 def test_english_mode(monkeypatch, tmp_path):
     app = _app(monkeypatch, tmp_path, "default.yaml")
     client = TestClient(app)
-    assert client.get("/healthz").json() == {"status": "ok", "mode": "english"}
+    assert client.get("/healthz").json() == {"status": "ok", "mode": "english", "session_active": False}
     assert client.get("/auth/me").json()["mode"] == "english"
     assert app.state.auth_db is app.state.db
 

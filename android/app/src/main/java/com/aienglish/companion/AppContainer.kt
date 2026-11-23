@@ -6,6 +6,7 @@ import com.aienglish.companion.data.AudioPrefsStore
 import com.aienglish.companion.data.CharacterSelectionStore
 import com.aienglish.companion.data.EnglishLevelStore
 import com.aienglish.companion.data.ServerConfigStore
+import com.aienglish.companion.data.ServerModeStore
 import com.aienglish.companion.data.api.ApiClient
 import com.aienglish.companion.data.audio.AudioCapture
 import com.aienglish.companion.data.audio.AudioPlayback
@@ -24,6 +25,7 @@ class AppContainer(context: Context) {
     val englishLevelStore = EnglishLevelStore(context.applicationContext)
     val audioPrefsStore = AudioPrefsStore(context.applicationContext)
     val appearanceStore = AppearanceStore(context.applicationContext)
+    val serverModeStore = ServerModeStore(context.applicationContext)
     val wsSessionClient = WsSessionClient(serverConfigStore)
     val audioCapture = AudioCapture(context.applicationContext)
     val audioPlayback = AudioPlayback(context.applicationContext)

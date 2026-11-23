@@ -14,8 +14,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-/** Typed client for `/characters`, `/scenarios`, `/conversations`, `/stats`
- * and `/vocabulary`
+/** Typed client for `/characters`, `/scenarios`, `/conversations`, `/stats`,
+ * `/vocabulary` and `/clients`
  * (`server/app/main.py`).
  * Reads the server config fresh on every call (via [configProvider]) so a
  * user changing it in Settings (`STORY-05-10`) doesn't require restarting
@@ -33,6 +33,9 @@ class ApiClient(
     )
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val slowHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder().readTimeout(java.time.Duration.ofSeconds(120)).build()
+    }
 
     suspend fun listCharacters(): ApiResult<List<CharacterPreset>> =
         decoded(request("GET", "/characters"))
@@ -108,6 +111,17 @@ class ApiClient(
     suspend fun deleteVocabulary(id: String): ApiResult<Unit> =
         toUnit(raw(request("DELETE", "/vocabulary/$id")))
 
+    /** Psychology clients (EPIC-11), most recently seen first. */
+    suspend fun listClients(): ApiResult<List<Client>> = decoded(request("GET", "/clients"))
+
+    suspend fun getClient(id: String): ApiResult<Client> = decoded(request("GET", "/clients/$id"))
+
+    /** A new random client: one LLM call on the server, ~15-20s (longer
+     * if the model has to load first), hence its own long timeout. */
+    suspend fun createClient(): ApiResult<Client> = decoded(request("POST", "/clients", ""), slowHttpClient)
+
+    suspend fun deleteClient(id: String): ApiResult<Unit> = toUnit(raw(request("DELETE", "/clients/$id")))
+
     /** The device this token belongs to — checks address and token together. */
     suspend fun authMe(): ApiResult<AuthMe> = decoded(request("GET", "/auth/me"))
 
@@ -127,13 +141,13 @@ class ApiClient(
         return builder.build()
     }
 
-    private suspend fun raw(request: Request?): ApiResult<String> = withContext(Dispatchers.IO) {
+    private suspend fun raw(request: Request?, client: OkHttpClient = httpClient): ApiResult<String> = withContext(Dispatchers.IO) {
         if (request == null) {
             val problem = configProvider().connectProblem ?: "Server is not configured."
             return@withContext ApiResult.NetworkError(IllegalStateException(problem))
         }
         try {
-            httpClient.newCall(request).execute().use { response ->
+            client.newCall(request).execute().use { response ->
                 val body = response.body?.string()
                 if (response.isSuccessful) {
                     ApiResult.Success(body ?: "")
@@ -146,8 +160,8 @@ class ApiClient(
         }
     }
 
-    private suspend inline fun <reified T> decoded(request: Request?): ApiResult<T> =
-        when (val result = raw(request)) {
+    private suspend inline fun <reified T> decoded(request: Request?, client: OkHttpClient = httpClient): ApiResult<T> =
+        when (val result = raw(request, client)) {
             is ApiResult.Success -> try {
                 ApiResult.Success(json.decodeFromString<T>(result.data))
             } catch (e: Exception) {

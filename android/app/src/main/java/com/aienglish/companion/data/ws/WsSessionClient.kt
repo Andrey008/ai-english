@@ -23,6 +23,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -94,6 +95,10 @@ class WsSessionClient(
     private val _prepareInfo = MutableStateFlow<PrepareInfo?>(null)
     val prepareInfoFlow: StateFlow<PrepareInfo?> = _prepareInfo.asStateFlow()
 
+    // Psychology mode only (EPIC-11); null for English sessions.
+    private val _consultation = MutableStateFlow<ConsultationTime?>(null)
+    val consultationFlow: StateFlow<ConsultationTime?> = _consultation.asStateFlow()
+
     @Volatile private var webSocket: WebSocket? = null
     // Only true between this socket's `session_ready` and its disconnect.
     // The mic streams continuously, and OkHttp queues anything sent before
@@ -129,6 +134,7 @@ class WsSessionClient(
         this.useMemory = useMemory
         this.resumeSessionId = resumeSessionId
         this.sessionId = null
+        _consultation.value = null
         explicitlyEnded = false
         reconnectAttempt = 0
         reconnectJob?.cancel()
@@ -269,6 +275,16 @@ class WsSessionClient(
         }
     }
 
+    private fun parseConsultation(obj: kotlinx.serialization.json.JsonObject): ConsultationTime? {
+        val limit = obj["limit_s"]?.jsonPrimitive?.intOrNull ?: return null
+        return ConsultationTime(
+            limitS = limit,
+            elapsedS = obj["elapsed_s"]?.jsonPrimitive?.intOrNull ?: 0,
+            phase = obj["phase"]?.jsonPrimitive?.content ?: "running",
+            receivedAtMs = System.currentTimeMillis(),
+        )
+    }
+
     private fun handleTextMessage(text: String) {
         val obj = json.parseToJsonElement(text).jsonObject
         val type = obj["type"]?.jsonPrimitive?.content ?: return
@@ -279,6 +295,7 @@ class WsSessionClient(
                 reconnectAttempt = 0
                 sessionReady = true
                 Log.i(TAG, "session_ready id=$id reconnected=${obj["reconnected"]}")
+                obj["consultation"]?.let { _consultation.value = parseConsultation(it.jsonObject) }
                 WsEvent.SessionReady(id, obj["reconnected"]?.jsonPrimitive?.boolean ?: false)
             }
             "session_state" -> {
@@ -315,6 +332,10 @@ class WsSessionClient(
             "error" -> WsEvent.ServerError(obj["message"]?.jsonPrimitive?.content ?: "unknown error")
             "session_ended" -> WsEvent.SessionEnded
             "bookmark_saved" -> WsEvent.BookmarkSaved
+            "consultation_time" -> {
+                _consultation.value = parseConsultation(obj)
+                return
+            }
             else -> return
         }
         clientScope.launch { _events.emit(event) }

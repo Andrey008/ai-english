@@ -3,6 +3,7 @@ package com.aienglish.companion.ui.screens
 import androidx.compose.animation.animateColorAsState
 import kotlinx.coroutines.delay
 import com.aienglish.companion.data.ws.PrepareInfo
+import com.aienglish.companion.data.ws.ConsultationTime
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.animation.core.animateFloatAsState
@@ -74,7 +75,7 @@ import com.aienglish.companion.ui.components.ChatTranscript
  * return here. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VoiceSessionScreen(onClose: () -> Unit) {
+fun VoiceSessionScreen(onClose: () -> Unit, psychology: Boolean = false) {
     val appContainer = LocalAppContainer.current
     val context = LocalContext.current
 
@@ -83,6 +84,7 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
     val sessionPhase by appContainer.wsSessionClient.sessionPhaseFlow.collectAsState()
     val prepareInfo by appContainer.wsSessionClient.prepareInfoFlow.collectAsState()
     val transcript by appContainer.liveTranscript.entries.collectAsState()
+    val consultation by appContainer.wsSessionClient.consultationFlow.collectAsState()
     // Shared with STORY-05-09's Bluetooth TWS media-button handler (lives in
     // the foreground service) via AudioSessionController.mutedFlow, not
     // owned locally — either source toggling mute must show up here.
@@ -112,9 +114,13 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
         appContainer.wsSessionClient.events.collect { event ->
             when (event) {
                 is WsEvent.ServerError -> errorMessage = event.message
-                is WsEvent.ConnectionLost -> errorMessage = "Connection lost — reconnecting…"
-                is WsEvent.Reconnecting -> errorMessage = "Reconnecting (attempt ${event.attempt})…"
-                is WsEvent.ReconnectFailed -> errorMessage = "Couldn't reconnect. Go back and continue the conversation again."
+                is WsEvent.ConnectionLost -> errorMessage =
+                    if (psychology) "Связь потеряна — переподключаюсь…" else "Connection lost — reconnecting…"
+                is WsEvent.Reconnecting -> errorMessage =
+                    if (psychology) "Переподключение (попытка ${event.attempt})…" else "Reconnecting (attempt ${event.attempt})…"
+                is WsEvent.ReconnectFailed -> errorMessage =
+                    if (psychology) "Не удалось переподключиться. Вернитесь назад и продолжите сессию."
+                    else "Couldn't reconnect. Go back and continue the conversation again."
                 is WsEvent.ConnectRefused -> errorMessage = event.message
                 is WsEvent.SessionReady -> errorMessage = null
                 is WsEvent.BookmarkSaved -> bookmarkAck++
@@ -140,8 +146,10 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
                 },
                 actions = {
                     // Type a word in without interrupting the character (AE-5).
-                    IconButton(onClick = { addingWord = true }) {
-                        Icon(Icons.Default.PlaylistAdd, contentDescription = "Add a word to Words")
+                    if (!psychology) {
+                        IconButton(onClick = { addingWord = true }) {
+                            Icon(Icons.Default.PlaylistAdd, contentDescription = "Add a word to Words")
+                        }
                     }
                 },
                 title = {
@@ -149,7 +157,8 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
                         Avatar(characterName, size = 40.dp)
                         Column(modifier = Modifier.padding(start = 12.dp)) {
                             Text(characterName, style = MaterialTheme.typography.titleMedium)
-                            StatusLine(if (sessionActive) sessionPhase else null, sessionActive, muted)
+                            StatusLine(if (sessionActive) sessionPhase else null, sessionActive, muted, psychology)
+                            consultation?.let { if (sessionActive) ConsultationClock(it) }
                         }
                     }
                 },
@@ -166,9 +175,11 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
                         MicButton(muted, listening = sessionPhase == SessionPhase.LISTENING) {
                             appContainer.audioSessionController.toggleMute()
                         }
-                        BookmarkButton(bookmarkAck) {
-                            if (!appContainer.wsSessionClient.sendBookmark()) {
-                                errorMessage = "Not connected — the bookmark wasn't saved."
+                        if (!psychology) {
+                            BookmarkButton(bookmarkAck) {
+                                if (!appContainer.wsSessionClient.sendBookmark()) {
+                                    errorMessage = "Not connected — the bookmark wasn't saved."
+                                }
                             }
                         }
                         FilledIconButton(
@@ -183,7 +194,7 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
                             ),
                         ) { Icon(Icons.Default.CallEnd, contentDescription = "End conversation", modifier = Modifier.size(30.dp)) }
                     } else {
-                        Button(onClick = onClose) { Text("Back to conversations") }
+                        Button(onClick = onClose) { Text(if (psychology) "Назад" else "Back to conversations") }
                     }
                 }
             }
@@ -199,7 +210,7 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
                 ) {
                     Row(modifier = Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(message, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        TextButton(onClick = { errorMessage = null }) { Text("Dismiss") }
+                        TextButton(onClick = { errorMessage = null }) { Text(if (psychology) "Скрыть" else "Dismiss") }
                     }
                 }
             }
@@ -217,9 +228,9 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
 
             val preparing = prepareInfo
             if (sessionActive && sessionPhase == SessionPhase.PREPARING && preparing != null) {
-                PreparingPanel(characterName, preparing, Modifier.weight(1f))
+                PreparingPanel(characterName, preparing, Modifier.weight(1f), psychology)
             } else if (transcript.isEmpty() && sessionPhase != SessionPhase.PROCESSING) {
-                EmptyCallHint(characterName, sessionActive, sessionPhase, Modifier.weight(1f))
+                EmptyCallHint(characterName, sessionActive, sessionPhase, Modifier.weight(1f), psychology)
             } else {
                 ChatTranscript(
                     transcript = transcript,
@@ -236,15 +247,15 @@ fun VoiceSessionScreen(onClose: () -> Unit) {
 
 /** "Listening…" with a pulsing dot, "Thinking…", "Speaking…". */
 @Composable
-private fun StatusLine(phase: SessionPhase?, active: Boolean, muted: Boolean) {
+private fun StatusLine(phase: SessionPhase?, active: Boolean, muted: Boolean, ru: Boolean = false) {
     val (label, color) = when {
-        !active -> "Conversation ended" to MaterialTheme.colorScheme.onSurfaceVariant
-        muted && phase == SessionPhase.LISTENING -> "Muted" to MaterialTheme.colorScheme.error
-        phase == SessionPhase.PREPARING -> "Getting ready…" to MaterialTheme.colorScheme.onSurfaceVariant
-        phase == SessionPhase.LISTENING -> "Listening — your turn" to Color(0xFF2E9D5B)
-        phase == SessionPhase.PROCESSING -> "Thinking…" to MaterialTheme.colorScheme.tertiary
-        phase == SessionPhase.SPEAKING -> "Speaking…" to MaterialTheme.colorScheme.primary
-        else -> "Connecting…" to MaterialTheme.colorScheme.onSurfaceVariant
+        !active -> (if (ru) "Сессия завершена" else "Conversation ended") to MaterialTheme.colorScheme.onSurfaceVariant
+        muted && phase == SessionPhase.LISTENING -> (if (ru) "Микрофон выключен" else "Muted") to MaterialTheme.colorScheme.error
+        phase == SessionPhase.PREPARING -> (if (ru) "Подготовка…" else "Getting ready…") to MaterialTheme.colorScheme.onSurfaceVariant
+        phase == SessionPhase.LISTENING -> (if (ru) "Слушает — ваша очередь" else "Listening — your turn") to Color(0xFF2E9D5B)
+        phase == SessionPhase.PROCESSING -> (if (ru) "Думает…" else "Thinking…") to MaterialTheme.colorScheme.tertiary
+        phase == SessionPhase.SPEAKING -> (if (ru) "Говорит…" else "Speaking…") to MaterialTheme.colorScheme.primary
+        else -> (if (ru) "Подключение…" else "Connecting…") to MaterialTheme.colorScheme.onSurfaceVariant
     }
     val pulse = rememberInfiniteTransition(label = "status")
     val alpha by pulse.animateFloat(0.3f, 1f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "alpha")
@@ -289,6 +300,32 @@ private fun BookmarkButton(ack: Int, onClick: () -> Unit) {
     }
 }
 
+/** Psychology consultation countdown (EPIC-11): "Осталось 12:34", amber in
+ * the last minutes, red when the time is up (nothing is cut — the client
+ * wraps up on its own). */
+@Composable
+private fun ConsultationClock(time: ConsultationTime) {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(time) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    val left = time.remainingS(now)
+    val wrapUpS = 5 * 60
+    val color = when {
+        left == 0 -> MaterialTheme.colorScheme.error
+        left <= wrapUpS -> Color(0xFFE08A00)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Text(
+        if (left == 0) "Время вышло" else "Осталось %d:%02d".format(left / 60, left % 60),
+        style = MaterialTheme.typography.bodySmall,
+        color = color,
+    )
+}
+
 /** The mic button gently pulses while it's the user's turn. */
 @Composable
 private fun MicButton(muted: Boolean, listening: Boolean, onClick: () -> Unit) {
@@ -315,7 +352,7 @@ private fun MicButton(muted: Boolean, listening: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun EmptyCallHint(name: String, active: Boolean, phase: SessionPhase?, modifier: Modifier) {
+private fun EmptyCallHint(name: String, active: Boolean, phase: SessionPhase?, modifier: Modifier, ru: Boolean = false) {
     Column(
         modifier = modifier.fillMaxWidth().padding(32.dp),
         verticalArrangement = Arrangement.Center,
@@ -325,8 +362,9 @@ private fun EmptyCallHint(name: String, active: Boolean, phase: SessionPhase?, m
         Text(name, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 16.dp))
         Text(
             when {
-                !active -> "Conversation ended"
-                phase == null -> "Connecting…"
+                !active -> if (ru) "Сессия завершена" else "Conversation ended"
+                phase == null -> if (ru) "Подключение…" else "Connecting…"
+                ru -> "Клиент ждёт — начните консультацию."
                 else -> "Say hello — $name is listening."
             },
             style = MaterialTheme.typography.bodyLarge,
@@ -351,7 +389,7 @@ internal fun prepareProgress(elapsedS: Double, expectedS: Double): Float {
 /** Session start while the server warms the model up: avatar, a progress
  * bar with a percentage, and what is happening. The mic opens after. */
 @Composable
-private fun PreparingPanel(name: String, info: PrepareInfo, modifier: Modifier) {
+private fun PreparingPanel(name: String, info: PrepareInfo, modifier: Modifier, ru: Boolean = false) {
     var progress by remember(info) { mutableFloatStateOf(0f) }
     LaunchedEffect(info) {
         while (true) {
@@ -368,7 +406,7 @@ private fun PreparingPanel(name: String, info: PrepareInfo, modifier: Modifier) 
     ) {
         Avatar(name, size = 96.dp)
         Text(
-            "$name is getting ready…",
+            if (ru) "$name готовится…" else "$name is getting ready…",
             style = MaterialTheme.typography.headlineSmall,
             modifier = Modifier.padding(top = 16.dp),
         )
@@ -382,8 +420,12 @@ private fun PreparingPanel(name: String, info: PrepareInfo, modifier: Modifier) 
             modifier = Modifier.padding(top = 8.dp),
         )
         Text(
-            if (info.modelLoading) "Loading the model into memory — the first conversation after a break takes a few seconds longer."
-            else "Reading the character and your conversation.",
+            when {
+                ru && info.modelLoading -> "Модель загружается в память — первая сессия после перерыва начинается чуть дольше."
+                ru -> "Клиент входит в роль."
+                info.modelLoading -> "Loading the model into memory — the first conversation after a break takes a few seconds longer."
+                else -> "Reading the character and your conversation."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 8.dp),
