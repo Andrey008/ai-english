@@ -6,19 +6,21 @@ import logging
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from pydantic import BaseModel, Field
 
 from app.auth import AuthMiddleware, config_flag
 from app.character_memory import CharacterMemoryService
 from app.claude_gateway import ClaudeGateway
-from app.config import get_config
+from app.config import app_mode, auth_db_config, get_config
 from app.conversation_engine import ConversationEngine
 from app.db import Database
 from app.interview.prep_client import PrepClient, PrepUnavailable
 from app.interview.translation import translate_missing
 from app.logging_setup import configure_logging
 from app.presets import CharacterPreset, PresetExistsError, PresetNotFoundError, PresetStore
+from app.psychology.card import public_view
+from app.psychology.client_gen import ClientGenerationError, ClientGenerator
 from app.scenarios import ScenarioDefinition, ScenarioExistsError, ScenarioNotFoundError, ScenarioStore
 from app.session_registry import SessionRegistry
 from app.stats import DEFAULT_IDLE_CAP_S, compute_stats
@@ -44,8 +46,11 @@ def create_app() -> FastAPI:
         openapi_url="/openapi.json" if docs else None,
     )
     app.state.config = config
+    mode = app_mode(config)
+    app.state.mode = mode
+    psychology = mode == "psychology"
     auth_required = config_flag(security.get("auth_required"), default=True)
-    app.add_middleware(AuthMiddleware, db_getter=lambda: app.state.db, enabled=auth_required)
+    app.add_middleware(AuthMiddleware, db_getter=lambda: app.state.auth_db, enabled=auth_required)
     if not auth_required:
         logger.warning("auth_disabled", extra={"hint": "every route is open to anyone who can reach the port"})
     app.state.stt_service = STTService(config)
@@ -53,6 +58,10 @@ def create_app() -> FastAPI:
     app.state.conversation_engine = ConversationEngine(config)
     app.state.session_registry = SessionRegistry()
     app.state.db = Database(config)
+    # Device tokens may live in another DB (psychology mode reuses the
+    # English one, ADR-0019) so one token works in both modes.
+    auth_config = auth_db_config(config)
+    app.state.auth_db = Database(auth_config) if auth_config else app.state.db
     app.state.preset_store = PresetStore(config)
     app.state.scenario_store = ScenarioStore(config)
     app.state.character_memory_service = CharacterMemoryService(config, app.state.db)
@@ -60,6 +69,8 @@ def create_app() -> FastAPI:
     app.state.claude_gateway = ClaudeGateway(config)
     app.state.prep_client = PrepClient(config)
     app.state.background_tasks = set()
+    app.state.client_generator = ClientGenerator(config)
+    app.state.client_gen_lock = asyncio.Lock()
     app.state.interviews = {}  # session_id → InterviewState (survives a reconnect)
 
     async def translate_prep_questions() -> None:
@@ -81,9 +92,12 @@ def create_app() -> FastAPI:
                 "stt_engine": config["stt"]["engine"],
                 "llm_model": config["llm"]["model"],
                 "tts_engine": config["tts"]["engine"],
+                "mode": mode,
             },
         )
         await app.state.db.start()
+        if app.state.auth_db is not app.state.db:
+            await app.state.auth_db.start()
         await app.state.stt_service.start()
         await app.state.tts_service.start()
         await app.state.conversation_engine.check_ready()
@@ -93,9 +107,12 @@ def create_app() -> FastAPI:
         warm = asyncio.create_task(app.state.conversation_engine.warm_model())
         app.state.background_tasks.add(warm)
         warm.add_done_callback(app.state.background_tasks.discard)
-        app.state.preset_store.ensure_seed()
+        if not psychology:  # the seed is an English character; clients are generated
+            app.state.preset_store.ensure_seed()
         logger.info("preset_store_ready", extra={"count": len(app.state.preset_store.list())})
-        if app.state.claude_gateway.configured:
+        if psychology:
+            logger.info("prep_translation_skipped", extra={"reason": "psychology mode"})
+        elif app.state.claude_gateway.configured:
             task = asyncio.create_task(translate_prep_questions())
             app.state.background_tasks.add(task)
             task.add_done_callback(app.state.background_tasks.discard)
@@ -107,18 +124,20 @@ def create_app() -> FastAPI:
         await app.state.stt_service.stop()
         await app.state.tts_service.stop()
         await app.state.db.stop()
+        if app.state.auth_db is not app.state.db:
+            await app.state.auth_db.stop()
 
     @app.get("/healthz")
     async def healthz() -> dict:
         logger.info("healthz_check")
-        return {"status": "ok"}
+        return {"status": "ok", "mode": mode}
 
     @app.get("/auth/me")
     async def auth_me(request: Request) -> dict:
         """The device this token belongs to. Clients call it to check the
         server address and token together."""
         device = getattr(request.state, "device", None)
-        return {"device": device, "auth_required": auth_required}
+        return {"device": device, "auth_required": auth_required, "mode": mode}
 
     @app.post("/warmup", status_code=202)
     async def warmup() -> dict:
@@ -133,41 +152,102 @@ def create_app() -> FastAPI:
         task.add_done_callback(app.state.background_tasks.discard)
         return {"model_loaded": False}
 
+    def english_only() -> None:
+        """English-only features don't exist in psychology mode: vocabulary,
+        and /characters (psychology clients go through /clients, which hides
+        the card until the first finished session)."""
+        if psychology:
+            raise HTTPException(status_code=404, detail="not available in psychology mode")
+
+    english = [Depends(english_only)]
+
+    def psychology_only() -> None:
+        if not psychology:
+            raise HTTPException(status_code=404, detail="only in psychology mode")
+
+    psych = [Depends(psychology_only)]
+
+    async def client_view(preset: CharacterPreset, counts: dict | None = None) -> dict:
+        if counts is None:
+            counts = (await app.state.db.session_counts_by_character()).get(preset.id)
+        counts = counts or {"sessions": 0, "finished": 0, "last_started_at": None}
+        return {"id": preset.id, **public_view(preset.client_card, unlocked=counts["finished"] > 0),
+                "sessions": counts["sessions"], "last_session_at": counts["last_started_at"]}
+
+    def get_client_preset(client_id: str) -> CharacterPreset:
+        preset = app.state.preset_store.get(client_id)
+        if preset is None or preset.session_mode != "client" or preset.client_card is None:
+            raise HTTPException(status_code=404, detail=f"client {client_id!r} not found")
+        return preset
+
+    def client_presets() -> list[CharacterPreset]:
+        return [p for p in app.state.preset_store.list() if p.session_mode == "client" and p.client_card]
+
+    @app.post("/clients", status_code=201, dependencies=psych)
+    async def generate_client() -> dict:
+        """A new random client (EPIC-11 STORY-11-03). Takes ~15-20s (one
+        LLM call); one generation at a time."""
+        async with app.state.client_gen_lock:
+            taken = {f"{p.client_card.first_name} {p.client_card.last_name}" for p in client_presets()}
+            try:
+                preset = await app.state.client_generator.generate(taken)
+            except ClientGenerationError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            app.state.preset_store.create(preset)
+        return await client_view(preset)
+
+    @app.get("/clients", dependencies=psych)
+    async def list_clients() -> list[dict]:
+        """Most recently seen first; never-seen (new) clients on top."""
+        counts = await app.state.db.session_counts_by_character()
+        views = [await client_view(p, counts.get(p.id)) for p in client_presets()]
+        return sorted(views, key=lambda v: (v["sessions"] == 0, v["last_session_at"] or ""), reverse=True)
+
+    @app.get("/clients/{client_id}", dependencies=psych)
+    async def get_client(client_id: str) -> dict:
+        return await client_view(get_client_preset(client_id))
+
+    @app.delete("/clients/{client_id}", status_code=204, dependencies=psych)
+    async def delete_client(client_id: str) -> None:
+        get_client_preset(client_id)
+        app.state.preset_store.delete(client_id)
+        await app.state.db.delete_character_memory(client_id)
+
     @app.websocket("/ws/session")
     async def ws_session(websocket: WebSocket) -> None:
         await handle_ws_session(websocket)
 
-    @app.post("/characters", status_code=201)
+    @app.post("/characters", status_code=201, dependencies=english)
     async def create_character(preset: CharacterPreset) -> CharacterPreset:
         try:
             return app.state.preset_store.create(preset)
         except PresetExistsError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @app.get("/characters")
+    @app.get("/characters", dependencies=english)
     async def list_characters() -> list[CharacterPreset]:
         return app.state.preset_store.list()
 
-    @app.get("/characters/{character_id}")
+    @app.get("/characters/{character_id}", dependencies=english)
     async def get_character(character_id: str) -> CharacterPreset:
         preset = app.state.preset_store.get(character_id)
         if preset is None:
             raise HTTPException(status_code=404, detail=f"character {character_id!r} not found")
         return preset
 
-    @app.put("/characters/{character_id}")
+    @app.put("/characters/{character_id}", dependencies=english)
     async def update_character(character_id: str, preset: CharacterPreset) -> CharacterPreset:
         try:
             return app.state.preset_store.update(character_id, preset)
         except PresetNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.delete("/characters/{character_id}", status_code=204)
+    @app.delete("/characters/{character_id}", status_code=204, dependencies=english)
     async def delete_character(character_id: str) -> None:
         if not app.state.preset_store.delete(character_id):
             raise HTTPException(status_code=404, detail=f"character {character_id!r} not found")
 
-    @app.delete("/characters/{character_id}/memory", status_code=204)
+    @app.delete("/characters/{character_id}/memory", status_code=204, dependencies=english)
     async def delete_character_memory(character_id: str) -> None:
         if app.state.preset_store.get(character_id) is None:
             raise HTTPException(status_code=404, detail=f"character {character_id!r} not found")
@@ -264,13 +344,13 @@ def create_app() -> FastAPI:
             character_name=name, is_interview=is_interview,
         )
 
-    @app.get("/vocabulary")
+    @app.get("/vocabulary", dependencies=english)
     async def list_vocabulary(status: str | None = Query(None, pattern=VOCAB_STATUS_PATTERN)) -> list[dict]:
         """Words collected from conversations (AE-5), newest first."""
         rows = await app.state.db.list_vocabulary(status)
         return [vocabulary_item(row, app.state.preset_store) for row in rows]
 
-    @app.post("/vocabulary", status_code=201)
+    @app.post("/vocabulary", status_code=201, dependencies=english)
     async def add_vocabulary(body: VocabularyAdd) -> dict:
         """A word typed in by hand. Saved at once; translation and
         explanation are filled in by the local LLM afterwards — after the
@@ -286,13 +366,13 @@ def create_app() -> FastAPI:
             task.add_done_callback(app.state.background_tasks.discard)
         return vocabulary_item(await app.state.db.get_vocabulary(word_id), app.state.preset_store)
 
-    @app.post("/vocabulary/status")
+    @app.post("/vocabulary/status", dependencies=english)
     async def set_vocabulary_statuses(body: VocabularyBulkStatus) -> dict:
         """Several at once, e.g. everything just copied → `added`."""
         await app.state.db.set_vocabulary_status(body.ids, body.status)
         return {"updated": len(body.ids)}
 
-    @app.patch("/vocabulary/{word_id}")
+    @app.patch("/vocabulary/{word_id}", dependencies=english)
     async def set_vocabulary_status(word_id: str, body: VocabularyStatus) -> dict:
         db = app.state.db
         if await db.get_vocabulary(word_id) is None:
@@ -300,7 +380,7 @@ def create_app() -> FastAPI:
         await db.set_vocabulary_status([word_id], body.status)
         return vocabulary_item(await db.get_vocabulary(word_id), app.state.preset_store)
 
-    @app.delete("/vocabulary/{word_id}", status_code=204)
+    @app.delete("/vocabulary/{word_id}", status_code=204, dependencies=english)
     async def delete_vocabulary(word_id: str) -> None:
         if not await app.state.db.delete_vocabulary(word_id):
             raise HTTPException(status_code=404, detail=f"word {word_id!r} not found")

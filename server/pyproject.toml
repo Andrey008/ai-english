@@ -20,7 +20,9 @@ dependencies = [
 [tool.uv]
 package = false
 # `menubar` (scripts/menubar.py) too, so a plain `uv run`/`uv sync` keeps rumps installed.
-default-groups = ["dev", "menubar"]
+# `xtts`: psychology mode's TTS (EPIC-11, ADR-0019); kept installed so one venv
+# serves both modes. English mode never imports it.
+default-groups = ["dev", "menubar", "xtts"]
 
 [dependency-groups]
 bench = [
@@ -28,6 +30,14 @@ bench = [
 ]
 dev = [
     "pytest>=9.2.0",
+]
+xtts = [
+    "coqui-tts>=0.27.5",
+    "torchcodec>=0.16.0",
+    "six>=1.16",  # imported by coqui-tts but not declared by it
+    # XTTS streaming (inference_stream) breaks on transformers 5.x
+    # (past_key_values is None in gpt_inference.forward).
+    "transformers>=4.57,<5",
 ]
 menubar = [
     "psutil>=7.2.2",

@@ -19,12 +19,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.auth import generate_token, hash_token  # noqa: E402
-from app.config import get_config  # noqa: E402
+from app.config import auth_db_config, get_config  # noqa: E402
 from app.db import Database  # noqa: E402
 
 
 async def main(args: argparse.Namespace) -> int:
-    db = Database(get_config())
+    config = get_config()
+    db = Database(auth_db_config(config) or config)  # where the server checks tokens
     await db.start()
     try:
         if args.command == "create":

@@ -17,6 +17,8 @@ from typing import Any, AsyncIterator
 
 import ollama
 
+from app.config import app_mode
+
 from app.persona import DEFAULT_SYSTEM_PROMPT
 
 logger = logging.getLogger("ai_english.conversation")
@@ -107,6 +109,15 @@ class ConversationEngine:
         self._pending_summaries: dict[str, tuple[str, int]] = {}
         self._reply_prewarm = bool(config["llm"].get("reply_prewarm", True))
         self._reply_prewarm_tasks: dict[str, asyncio.Task] = {}
+        # Hard cap on spoken sentences per reply (EPIC-11: a client must not
+        # monologue; the spike saw 3-paragraph replies). 0 = no cap.
+        self._max_sentences = int(config["llm"].get("max_reply_sentences") or 0)
+        if app_mode(config) == "psychology":
+            from app.psychology.prompts import WRAP_UP_TITLE, WRAP_UP_WITH_NOTES
+
+            self._wrap_up_prompts = (WRAP_UP_TITLE, WRAP_UP_WITH_NOTES)
+        else:
+            self._wrap_up_prompts = (_WRAP_UP_TITLE, _WRAP_UP_WITH_NOTES)
 
     async def check_ready(self) -> None:
         """Fail fast at server startup if Ollama is unreachable or the
@@ -262,7 +273,7 @@ class ConversationEngine:
             resp = await self._client.chat(
                 model=self._model, keep_alive=self._keep_alive,
                 messages=messages + [
-                    {"role": "user", "content": _WRAP_UP_WITH_NOTES if with_notes else _WRAP_UP_TITLE}
+                    {"role": "user", "content": self._wrap_up_prompts[1] if with_notes else self._wrap_up_prompts[0]}
                 ],
                 stream=False,
                 think=False,
@@ -395,6 +406,8 @@ class ConversationEngine:
         buf = ""
         full_reply = ""
         cancelled = False
+        spoken: list[str] = []
+        capped = False
         try:
             async for chunk in stream:
                 if cancel_event.is_set():
@@ -407,9 +420,20 @@ class ConversationEngine:
                 while match:
                     sentence = buf[: match.end()].strip()
                     if sentence:
+                        spoken.append(sentence)
                         yield {"type": "sentence", "text": sentence}
                     buf = buf[match.end():]
                     match = SENTENCE_END.search(buf)
+                    if self._max_sentences and len(spoken) >= self._max_sentences:
+                        capped = True
+                        break
+                if capped:
+                    # History keeps only what was said, so the next turn
+                    # (and the reply prewarm) match the audio exactly.
+                    full_reply, buf = " ".join(spoken), ""
+                    logger.info("conversation_reply_capped", extra={"session_id": session_id,
+                                                                    "sentences": len(spoken)})
+                    break
         except (ollama.ResponseError, ConnectionError, OSError) as exc:
             raise ConversationEngineError(f"Ollama stream failed: {exc}") from exc
         finally:
