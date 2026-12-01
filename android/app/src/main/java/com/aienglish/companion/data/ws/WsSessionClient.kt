@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
@@ -73,8 +74,17 @@ class WsSessionClient(
     private val json = Json { ignoreUnknownKeys = true }
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _events = MutableSharedFlow<WsEvent>(extraBufferCapacity = 64)
+    private val _events = MutableSharedFlow<WsEvent>(extraBufferCapacity = 256)
     val events: SharedFlow<WsEvent> = _events.asSharedFlow()
+
+    /** Frames arrive one by one on OkHttp's reader thread; emitting right
+     * there keeps them in order. A `launch` per frame on Dispatchers.IO
+     * let a burst of audio chunks (Kokoro sends a whole sentence at once)
+     * race each other, so 250ms pieces of speech played out of order —
+     * the "crumpled, speeds up then slows down" voice (2026-11-28). */
+    private fun emitInOrder(event: WsEvent) {
+        if (!_events.tryEmit(event)) runBlocking { _events.emit(event) }
+    }
 
     // STORY-05-10: Settings needs to know whether it's safe to repoint the
     // server address — changing it out from under a live session would
@@ -241,7 +251,7 @@ class WsSessionClient(
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             val index = currentAudioSentenceIndex ?: return
-            clientScope.launch { _events.emit(WsEvent.AudioChunk(index, bytes.toByteArray())) }
+            emitInOrder(WsEvent.AudioChunk(index, bytes.toByteArray()))
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -338,7 +348,7 @@ class WsSessionClient(
             }
             else -> return
         }
-        clientScope.launch { _events.emit(event) }
+        emitInOrder(event)
     }
 
     /** Stop for good with [WsEvent.ConnectRefused]. */

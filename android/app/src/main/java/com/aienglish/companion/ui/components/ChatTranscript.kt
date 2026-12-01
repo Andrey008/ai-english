@@ -6,6 +6,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -51,8 +53,21 @@ fun ChatTranscript(
     contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
 ) {
     val itemCount = transcript.size + if (activity == ChatActivity.THINKING) 1 else 0
-    LaunchedEffect(itemCount) {
-        if (itemCount > 0) listState.animateScrollToItem(itemCount - 1)
+    // A reply grows inside one bubble (sentences are appended to the last
+    // entry), so also follow its length, and scroll to the bubble's bottom,
+    // not its top — a long reply is taller than the screen.
+    val lastTextLength = transcript.lastOrNull()?.text?.length ?: 0
+    LaunchedEffect(itemCount, lastTextLength) {
+        if (itemCount == 0) return@LaunchedEffect
+        val lastIndex = itemCount - 1
+        if (listState.layoutInfo.visibleItemsInfo.none { it.index == lastIndex }) {
+            listState.animateScrollToItem(lastIndex)
+        }
+        withFrameNanos { } // let the grown bubble be measured first
+        val info = listState.layoutInfo
+        val last = info.visibleItemsInfo.lastOrNull { it.index == lastIndex } ?: return@LaunchedEffect
+        val overflow = last.offset + last.size - (info.viewportEndOffset - info.afterContentPadding)
+        if (overflow > 0) listState.animateScrollBy(overflow.toFloat())
     }
     LazyColumn(
         state = listState,

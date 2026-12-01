@@ -127,7 +127,12 @@ INBOUND_GAP_LOG_S = 2.0
 PCM_BYTES_PER_SECOND = 32000  # 16kHz * 16-bit mono
 # Network transit + client AudioTrack buffering on top of the pure audio
 # duration, before the phone is actually silent again.
-PLAYBACK_TAIL_MARGIN_S = 0.4
+PLAYBACK_TAIL_MARGIN_S = 0.65  # 0.4 + the client's 250ms reply pre-roll (AudioPlayback.PREROLL_MS)
+# With less audio than this left to play mid-reply, the next sentence is
+# spoken clause by clause instead of after its full stop: an LLM sentence
+# of 20+ words takes ~2s to generate + ~1s to synthesize, longer than a
+# short opener like "That's fantastic, Pat!" plays (2026-11-24 session).
+EARLY_SPLIT_SLACK_S = 1.5
 # whisper.cpp's non-speech markers ("[BLANK_AUDIO]", "(music)", ...).
 NON_SPEECH_MARKER = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*")
 
@@ -152,10 +157,11 @@ PREPARE_SILENT_S = 0.5
 PREPARE_MAX_S = 90.0
 
 
-def _save_debug_audio(session_id: str, pcm: bytes) -> str | None:
+def _save_debug_audio(session_id: str, pcm: bytes, kind: str = "") -> str | None:
     try:
         DEBUG_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-        path = DEBUG_AUDIO_DIR / f"{session_id[:8]}_{time.strftime('%H%M%S')}_{len(pcm) // 32}ms.wav"
+        tag = f"_{kind}" if kind else ""
+        path = DEBUG_AUDIO_DIR / f"{session_id[:8]}{tag}_{time.strftime('%H%M%S')}_{len(pcm) // 32}ms.wav"
         path.write_bytes(pcm16_to_wav_bytes(pcm))
         return str(path)
     except OSError:
@@ -171,9 +177,31 @@ class PlaybackClock:
 
     def __init__(self) -> None:
         self._until = 0.0
+        self._in_reply = False
+        self.gaps: list[float] = []
+        # `tts.save_replies`: the exact PCM sent for the current reply.
+        self.kept: bytearray | None = None
+
+    def begin_reply(self) -> None:
+        """Start counting playback gaps: audio that arrives after the
+        phone ran out of queued audio mid-reply (server-side estimate —
+        network jitter not included)."""
+        self._in_reply = False
+        self.gaps = []
+        if self.kept is not None:
+            self.kept = bytearray()
+
+    def running_low(self) -> bool:
+        """Mid-reply and less than EARLY_SPLIT_SLACK_S of audio still
+        queued on the phone."""
+        return self._in_reply and self._until - time.monotonic() < EARLY_SPLIT_SLACK_S
 
     def add(self, pcm_bytes: int) -> None:
-        self._until = max(self._until, time.monotonic()) + pcm_bytes / PCM_BYTES_PER_SECOND
+        now = time.monotonic()
+        if self._in_reply and now > self._until + 0.05:
+            self.gaps.append(round(now - self._until, 2))
+        self._in_reply = True
+        self._until = max(self._until, now) + pcm_bytes / PCM_BYTES_PER_SECOND
 
     async def wait_drained(self) -> None:
         remaining = self._until + PLAYBACK_TAIL_MARGIN_S - time.monotonic()
@@ -407,6 +435,8 @@ async def handle_ws_session(websocket: WebSocket) -> None:
     clean_end = False
     turn_task: asyncio.Task | None = None
     clock = PlaybackClock()
+    if app.state.config["tts"].get("save_replies", False):
+        clock.kept = bytearray()
 
     # Smart turn (`turn_detection.py`): a VAD pause doesn't end the turn
     # by itself — the utterance is transcribed first, and if it looks
@@ -731,6 +761,8 @@ async def _speak_sentence(
             sent_bytes += len(pcm_chunk)
             if clock is not None:
                 clock.add(len(pcm_chunk))
+                if clock.kept is not None:
+                    clock.kept += pcm_chunk
             if first_audio_at is None:
                 first_audio_at = time.monotonic()
     except TTSServiceError as exc:
@@ -798,6 +830,8 @@ async def _handle_turn(
     await websocket.send_json({"type": "session_state", "state": "speaking"})
     t_stt = time.monotonic()
     t_first_sentence = t_first_audio = None
+    if clock is not None:
+        clock.begin_reply()
 
     if plan is not None and plan.kind == "scripted":
         # Interview: skip / repeat, or "okay" + next question — no LLM.
@@ -827,10 +861,12 @@ async def _handle_turn(
 
     try:
         sentence_index = 0
+        early_clauses = 0
         reply_bytes = 0
         full_reply = ""
         async for event in conversation_engine.generate_reply(
-            session_id, llm_text, reply_suffix=reply_suffix if plan is not None else None
+            session_id, llm_text, reply_suffix=reply_suffix if plan is not None else None,
+            split_early=clock.running_low if clock is not None else None,
         ):
             if event["type"] in ("done", "cancelled"):
                 full_reply = event.get("full_text", "")
@@ -844,6 +880,7 @@ async def _handle_turn(
                 continue  # e.g. a sentence that was only emoji
             if t_first_sentence is None:
                 t_first_sentence = time.monotonic()
+            early_clauses += bool(event.get("clause"))
             sent_at, sent = await _speak_sentence(
                 websocket, tts_service, session_id, spoken, sentence_index, voice_id, clock
             )
@@ -873,6 +910,10 @@ async def _handle_turn(
                 "sentences": sentence_index,
                 "user_words": len(transcript.split()),
                 "reply_words": len(full_reply.split()),
+                "playback_gaps_s": clock.gaps if clock is not None else None,
+                "reply_audio_path": _save_debug_audio(session_id, bytes(clock.kept), "reply")
+                if clock is not None and clock.kept else None,
+                "early_clauses": early_clauses,
                 **({"interview_index": interview.index, "interview_command": plan.command,
                     "followups_used": interview.followups_used} if plan is not None else {}),
             },

@@ -86,6 +86,10 @@ tts:
     model_path: models/kokoro/kokoro-v1.0.onnx
     voices_path: models/kokoro/voices-v1.0.bin
     speed: 1.0
+  # Save each reply's audio exactly as sent to the phone (server/data/
+  # debug_audio/*_reply_*.wav), to tell server-side from phone-side
+  # artifacts (2026-11-28: words "crumpled" on the phone).
+  save_replies: false
 
 vad:
   engine: silero

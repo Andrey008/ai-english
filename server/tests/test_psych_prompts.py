@@ -106,3 +106,24 @@ def test_client_memory_uses_the_russian_client_template():
         service._client = fake = FakeOllama("")
         asyncio.run(service.update_after_session("s", "c", "Анна"))
         assert marker in fake.calls[-1]
+
+
+def test_split_early_yields_a_clause_and_keeps_history_whole():
+    engine = ConversationEngine({"llm": {"model": "m", "max_reply_sentences": 2, "reply_prewarm": False}})
+    engine._client = FakeOllama("Hi. When I was a kid in Kyiv, we built rafts every summer. Bye. Extra.")
+
+    async def go():
+        engine.start_session("s", system_prompt="P")
+        return [e async for e in engine.generate_reply("s", "x", split_early=lambda: True)]
+    events = asyncio.run(go())
+    texts = [e["text"] for e in events if e["type"] == "sentence"]
+    # the clause doesn't count towards the 2-sentence cap
+    assert texts == ["Hi.", "When I was a kid in Kyiv,", "we built rafts every summer."]
+    assert events[1].get("clause") and not events[2].get("clause")
+    assert events[-1]["full_text"] == "Hi. When I was a kid in Kyiv, we built rafts every summer."
+
+
+def test_early_clause_needs_enough_words():
+    from app.conversation_engine import early_clause
+    assert early_clause("Well, I think ") is None
+    assert early_clause("Well, I think that it works, ") == len("Well, I think that it works, ")

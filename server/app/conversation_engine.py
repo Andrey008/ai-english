@@ -24,6 +24,20 @@ from app.persona import DEFAULT_SYSTEM_PROMPT
 logger = logging.getLogger("ai_english.conversation")
 
 SENTENCE_END = re.compile(r"[.!?]+[\"')\]]?\s")
+# Where a long sentence may be cut for TTS when audio is about to run out
+# (`split_early`): after a comma/semicolon/colon/dash, with enough words
+# before it that the piece still sounds like a phrase.
+CLAUSE_END = re.compile(r"(?:[,;:]|\s[—–-])\s")
+CLAUSE_MIN_WORDS = 5
+
+
+def early_clause(buf: str) -> int | None:
+    """End offset of the first clause in `buf` long enough to speak on its
+    own, or None."""
+    for match in CLAUSE_END.finditer(buf):
+        if len(buf[: match.end()].split()) >= CLAUSE_MIN_WORDS:
+            return match.end()
+    return None
 
 
 def split_sentences(text: str) -> list[str]:
@@ -373,7 +387,8 @@ class ConversationEngine:
         logger.info("conversation_session_ended", extra={"session_id": session_id})
 
     async def generate_reply(
-        self, session_id: str, user_text: str, reply_suffix: Callable[[str], str | None] | None = None
+        self, session_id: str, user_text: str, reply_suffix: Callable[[str], str | None] | None = None,
+        split_early: Callable[[], bool] | None = None,
     ) -> AsyncIterator[dict]:
         """Yields {"type": "sentence", "text": ...} as sentences complete,
         then a final {"type": "done", "full_text": ...}. Raises
@@ -384,6 +399,12 @@ class ConversationEngine:
         question, verbatim. It is yielded as more sentences and stored as
         part of the same assistant message, so the history (and the reply
         prewarm) matches exactly what was spoken.
+
+        `split_early` is asked while a sentence is still incomplete; True
+        (the client is about to run out of audio) yields the sentence's
+        first clause as its own "sentence" event, so TTS can start on it
+        instead of waiting for the full stop. Pieces don't count towards
+        `max_reply_sentences`.
         """
         await self._cancel_reply_prewarm(session_id)
         await self._defer_compaction(session_id)
@@ -407,6 +428,7 @@ class ConversationEngine:
         full_reply = ""
         cancelled = False
         spoken: list[str] = []
+        sentences_done = 0
         capped = False
         try:
             async for chunk in stream:
@@ -421,12 +443,18 @@ class ConversationEngine:
                     sentence = buf[: match.end()].strip()
                     if sentence:
                         spoken.append(sentence)
+                        sentences_done += 1
                         yield {"type": "sentence", "text": sentence}
                     buf = buf[match.end():]
                     match = SENTENCE_END.search(buf)
-                    if self._max_sentences and len(spoken) >= self._max_sentences:
+                    if self._max_sentences and sentences_done >= self._max_sentences:
                         capped = True
                         break
+                if not capped and split_early is not None and (cut := early_clause(buf)) and split_early():
+                    clause = buf[:cut].strip()
+                    spoken.append(clause)
+                    yield {"type": "sentence", "text": clause, "clause": True}
+                    buf = buf[cut:]
                 if capped:
                     # History keeps only what was said, so the next turn
                     # (and the reply prewarm) match the audio exactly.
