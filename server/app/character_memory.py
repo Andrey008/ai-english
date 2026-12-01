@@ -24,6 +24,8 @@ from typing import Any
 
 import ollama
 
+from app.config import app_mode
+
 logger = logging.getLogger("ai_english.character_memory")
 
 SUMMARY_PROMPT_TEMPLATE = """You maintain {name}'s memory of an ongoing relationship with one user, across separate conversation sessions.
@@ -45,6 +47,9 @@ class CharacterMemoryService:
         self._keep_alive = str(config["llm"].get("keep_alive", "1h"))
         self._db = db
         self._client = ollama.AsyncClient()
+        # Psychology mode (EPIC-11): the memory is the CLIENT's memory of its
+        # sessions with the psychologist, in Russian.
+        self._psychology = app_mode(config) == "psychology"
 
     async def update_after_session(
         self, session_id: str, character_id: str, character_name: str, since: str | None = None
@@ -57,11 +62,15 @@ class CharacterMemoryService:
 
         transcript_text = "\n".join(f"{turn['role']}: {turn['text']}" for turn in transcript)
         existing = await self._db.get_character_memory(character_id)
-        existing_summary = (
-            existing["rolling_summary"] if existing else "(no prior memory yet — this is the first session together)"
-        )
+        if self._psychology:
+            from app.psychology.prompts import CLIENT_MEMORY_PROMPT, NO_MEMORY_YET
 
-        prompt = SUMMARY_PROMPT_TEMPLATE.format(
+            template, empty = CLIENT_MEMORY_PROMPT, NO_MEMORY_YET
+        else:
+            template, empty = SUMMARY_PROMPT_TEMPLATE, "(no prior memory yet — this is the first session together)"
+        existing_summary = existing["rolling_summary"] if existing else empty
+
+        prompt = template.format(
             name=character_name, existing_summary=existing_summary, transcript=transcript_text
         )
         try:

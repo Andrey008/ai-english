@@ -12,6 +12,11 @@ Kokoro (ADR-0018) is the second engine: much more natural voices, all
 in one ~330MB ONNX model + one voices file, CPU-only (it doesn't compete
 with Ollama for the GPU). ~0.4s per sentence vs Piper's ~0.06s. A
 character picks its engine with `tts_engine`; Piper stays the fallback.
+
+XTTS v2 (EPIC-11, ADR-0019) is the third: psychology mode's Russian
+voices (58 built-in speakers). Torch on MPS, streamed with
+`inference_stream` (first chunk ~0.15-0.3s warm). Loaded only when
+`tts.xtts` is configured, so English mode never pays its ~2GB.
 """
 from __future__ import annotations
 
@@ -60,6 +65,16 @@ def speakable_text(text: str) -> str:
     return _SPACES.sub(" ", kept).replace(" ?", "?").strip()
 
 
+_PARENTHESIZED = re.compile(r"\([^)]*\)")
+
+
+def without_stage_directions(text: str) -> str:
+    """Psychology clients (EPIC-11) write "(Вздыхает)", "(Взгляд опускается)"
+    despite the prompt: kept in the transcript (useful to read), never read
+    aloud. Not applied in English mode."""
+    return _SPACES.sub(" ", _PARENTHESIZED.sub("", text)).strip()
+
+
 def _to_output_rate(pcm16: bytes, sample_rate: int) -> bytes:
     if sample_rate == OUTPUT_SAMPLE_RATE:
         return pcm16
@@ -74,7 +89,7 @@ class TTSServiceError(RuntimeError):
 
 @dataclass(frozen=True)
 class Voice:
-    engine: str  # "piper" | "kokoro"
+    engine: str  # "piper" | "kokoro" | "xtts"
     voice_id: str
 
 
@@ -127,6 +142,58 @@ class KokoroEngine:
             yield pcm[i:i + step]
 
 
+class XttsEngine:
+    def __init__(self, config: dict[str, Any]):
+        self._model_name = config.get("model", "tts_models/multilingual/multi-dataset/xtts_v2")
+        self._device = config.get("device", "mps")
+        self._language = config.get("language", "ru")
+        self._chunk_size = int(config.get("stream_chunk_size", 20))
+        self._model = None
+        self._speakers: dict[str, dict] = {}
+        self._run_lock = threading.Lock()  # one synthesis at a time on the GPU
+
+    def load(self) -> None:
+        import os
+
+        os.environ.setdefault("COQUI_TOS_AGREED", "1")
+        from TTS.api import TTS
+
+        api = TTS(self._model_name)
+        device = self._device
+        if device == "mps" and not torch.backends.mps.is_available():
+            device = "cpu"
+        api.to(device)
+        self._model = api.synthesizer.tts_model
+        self._speakers = dict(self._model.speaker_manager.speakers)
+        self._device = device
+        first = next(iter(self._speakers))
+        for _ in self.synthesize("Здравствуйте.", first):  # the first run is several times slower
+            pass
+        logger.info("tts_xtts_loaded", extra={"device": device, "speakers": len(self._speakers)})
+
+    @property
+    def speakers(self) -> list[str]:
+        return list(self._speakers)
+
+    def has_voice(self, voice_id: str) -> bool:
+        return voice_id in self._speakers
+
+    def synthesize(self, text: str, voice_id: str):
+        """Yields 16-bit PCM at OUTPUT_SAMPLE_RATE (blocking; run in a thread)."""
+        speaker = self._speakers[voice_id]
+        with self._run_lock, torch.inference_mode():
+            for chunk in self._model.inference_stream(
+                text, self._language, speaker["gpt_cond_latent"], speaker["speaker_embedding"],
+                stream_chunk_size=self._chunk_size, enable_text_splitting=False,
+            ):
+                audio = chunk.detach().float().cpu().numpy().reshape(-1)
+                pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+                yield _to_output_rate(pcm, XTTS_SAMPLE_RATE)
+
+
+XTTS_SAMPLE_RATE = 24000
+
+
 class TTSService:
     def __init__(self, config: dict[str, Any]):
         tts_config = config["tts"]
@@ -137,6 +204,9 @@ class TTSService:
         kokoro_config = tts_config.get("kokoro")
         self._kokoro = KokoroEngine(kokoro_config) if kokoro_config else None
         self._kokoro_ready = False
+        xtts_config = tts_config.get("xtts")
+        self._xtts = XttsEngine(xtts_config) if xtts_config else None
+        self._xtts_ready = False
 
     async def start(self) -> None:
         logger.info("tts_service_starting", extra={"default_voice": self._default_voice_id})
@@ -147,7 +217,18 @@ class TTSService:
                 self._kokoro_ready = True
             else:
                 logger.warning("tts_kokoro_model_missing", extra={"fallback": self._default_voice_id})
-        logger.info("tts_service_ready", extra={"loaded_voices": list(self._voices), "kokoro": self._kokoro_ready})
+        if self._xtts is not None:
+            try:
+                await asyncio.to_thread(self._xtts.load)
+                self._xtts_ready = True
+            except Exception:  # noqa: BLE001 — never fail startup over an optional engine
+                logger.exception("tts_xtts_load_failed", extra={"fallback": self._default_voice_id})
+        logger.info("tts_service_ready", extra={
+            "loaded_voices": list(self._voices), "kokoro": self._kokoro_ready, "xtts": self._xtts_ready,
+        })
+
+    def xtts_speakers(self) -> list[str]:
+        return self._xtts.speakers if self._xtts_ready else []
 
     def resolve(self, engine: str | None, voice_id: str | None) -> Voice:
         """The voice a character asked for, or the default Piper voice if
@@ -155,6 +236,11 @@ class TTSService:
         if engine == "kokoro" and voice_id:
             if self._kokoro_ready and self._kokoro.has_voice(voice_id):
                 return Voice("kokoro", voice_id)
+            logger.warning("tts_voice_unavailable", extra={"engine": engine, "voice_id": voice_id})
+            return Voice("piper", self._default_voice_id)
+        if engine == "xtts" and voice_id:
+            if self._xtts_ready and self._xtts.has_voice(voice_id):
+                return Voice("xtts", voice_id)
             logger.warning("tts_voice_unavailable", extra={"engine": engine, "voice_id": voice_id})
             return Voice("piper", self._default_voice_id)
         return Voice("piper", voice_id or self._default_voice_id)
@@ -188,6 +274,8 @@ class TTSService:
             voice = Voice("piper", voice or self._default_voice_id)
         if voice.engine == "kokoro":
             chunks = lambda: self._kokoro.synthesize(text, voice.voice_id)  # noqa: E731
+        elif voice.engine == "xtts":
+            chunks = lambda: self._xtts.synthesize(text, voice.voice_id)  # noqa: E731
         else:
             piper_voice = await self._get_voice(voice.voice_id)
             chunks = lambda: (  # noqa: E731

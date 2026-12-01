@@ -17,12 +17,14 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -72,8 +74,17 @@ class WsSessionClient(
     private val json = Json { ignoreUnknownKeys = true }
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _events = MutableSharedFlow<WsEvent>(extraBufferCapacity = 64)
+    private val _events = MutableSharedFlow<WsEvent>(extraBufferCapacity = 256)
     val events: SharedFlow<WsEvent> = _events.asSharedFlow()
+
+    /** Frames arrive one by one on OkHttp's reader thread; emitting right
+     * there keeps them in order. A `launch` per frame on Dispatchers.IO
+     * let a burst of audio chunks (Kokoro sends a whole sentence at once)
+     * race each other, so 250ms pieces of speech played out of order —
+     * the "crumpled, speeds up then slows down" voice (2026-11-28). */
+    private fun emitInOrder(event: WsEvent) {
+        if (!_events.tryEmit(event)) runBlocking { _events.emit(event) }
+    }
 
     // STORY-05-10: Settings needs to know whether it's safe to repoint the
     // server address — changing it out from under a live session would
@@ -93,6 +104,10 @@ class WsSessionClient(
 
     private val _prepareInfo = MutableStateFlow<PrepareInfo?>(null)
     val prepareInfoFlow: StateFlow<PrepareInfo?> = _prepareInfo.asStateFlow()
+
+    // Psychology mode only (EPIC-11); null for English sessions.
+    private val _consultation = MutableStateFlow<ConsultationTime?>(null)
+    val consultationFlow: StateFlow<ConsultationTime?> = _consultation.asStateFlow()
 
     @Volatile private var webSocket: WebSocket? = null
     // Only true between this socket's `session_ready` and its disconnect.
@@ -129,6 +144,7 @@ class WsSessionClient(
         this.useMemory = useMemory
         this.resumeSessionId = resumeSessionId
         this.sessionId = null
+        _consultation.value = null
         explicitlyEnded = false
         reconnectAttempt = 0
         reconnectJob?.cancel()
@@ -235,7 +251,7 @@ class WsSessionClient(
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             val index = currentAudioSentenceIndex ?: return
-            clientScope.launch { _events.emit(WsEvent.AudioChunk(index, bytes.toByteArray())) }
+            emitInOrder(WsEvent.AudioChunk(index, bytes.toByteArray()))
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -269,6 +285,16 @@ class WsSessionClient(
         }
     }
 
+    private fun parseConsultation(obj: kotlinx.serialization.json.JsonObject): ConsultationTime? {
+        val limit = obj["limit_s"]?.jsonPrimitive?.intOrNull ?: return null
+        return ConsultationTime(
+            limitS = limit,
+            elapsedS = obj["elapsed_s"]?.jsonPrimitive?.intOrNull ?: 0,
+            phase = obj["phase"]?.jsonPrimitive?.content ?: "running",
+            receivedAtMs = System.currentTimeMillis(),
+        )
+    }
+
     private fun handleTextMessage(text: String) {
         val obj = json.parseToJsonElement(text).jsonObject
         val type = obj["type"]?.jsonPrimitive?.content ?: return
@@ -279,6 +305,7 @@ class WsSessionClient(
                 reconnectAttempt = 0
                 sessionReady = true
                 Log.i(TAG, "session_ready id=$id reconnected=${obj["reconnected"]}")
+                obj["consultation"]?.let { _consultation.value = parseConsultation(it.jsonObject) }
                 WsEvent.SessionReady(id, obj["reconnected"]?.jsonPrimitive?.boolean ?: false)
             }
             "session_state" -> {
@@ -315,9 +342,13 @@ class WsSessionClient(
             "error" -> WsEvent.ServerError(obj["message"]?.jsonPrimitive?.content ?: "unknown error")
             "session_ended" -> WsEvent.SessionEnded
             "bookmark_saved" -> WsEvent.BookmarkSaved
+            "consultation_time" -> {
+                _consultation.value = parseConsultation(obj)
+                return
+            }
             else -> return
         }
-        clientScope.launch { _events.emit(event) }
+        emitInOrder(event)
     }
 
     /** Stop for good with [WsEvent.ConnectRefused]. */

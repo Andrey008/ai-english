@@ -24,3 +24,11 @@ def test_drops_bracketed_placeholders():
 
 def test_plain_text_untouched():
     assert speakable_text("Hello there, how are you?") == "Hello there, how are you?"
+
+
+def test_stage_directions_are_not_spoken():
+    from app.tts_service import without_stage_directions
+
+    assert without_stage_directions("(Вздыхает) Ну... грустно.") == "Ну... грустно."
+    assert without_stage_directions("Не очень хорошо. (Взгляд опускается)") == "Не очень хорошо."
+    assert without_stage_directions("(пауза)") == ""

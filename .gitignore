@@ -42,6 +42,10 @@ local.properties
 /server/data/*.db
 /server/data/*.db-*
 /server/data/debug_audio/
+# Psychology mode (EPIC-11): generated clients are practice data, not seed
+# content — never committed.
+/server/data/psych_clients/
+/server/data/psych_scenarios/
 
 # Vendored external tools built for PoC spikes (not our code)
 /poc/whisper.cpp/

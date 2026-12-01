@@ -1,0 +1,80 @@
+# Psychology practice mode (EPIC-11, ADR-0019): the AI plays a generated
+# client of a psychologist, the user consults. Russian only for now.
+# Everything not set here comes from default.yaml.
+#   AI_ENGLISH_CONFIG_FILE=models_config/psychology.yaml uv run uvicorn app.main:app
+extends: default.yaml
+mode: psychology
+
+stt:
+  # Russian only (Ukrainian deferred). NB: forced `ru` rewrites Ukrainian
+  # speech into Russian — revisit (auto-detect) when Ukrainian comes back.
+  language: ru
+
+tts:
+  # Fallback only (a client whose XTTS voice is unavailable). Russian Piper
+  # voice from poc/voices (download: rhasspy/piper-voices on HuggingFace).
+  voice: ru_RU-irina-medium
+  kokoro: null              # English-only engine, not loaded here
+  xtts:
+    model: tts_models/multilingual/multi-dataset/xtts_v2
+    device: mps             # falls back to cpu
+    language: ru
+    # Tokens per streamed piece: smaller = earlier first audio, more pieces.
+    stream_chunk_size: 20
+
+llm:
+  # A client answers, it doesn't monologue: replies are cut after this many
+  # spoken sentences (the prompt asks for 1-3).
+  max_reply_sentences: 4
+
+security:
+  # Device tokens stay in the English DB: one token works in both modes.
+  auth_db_path: server/data/ai_english.db
+
+persistence:
+  # Own DB: psychology sessions never mix with English data.
+  db_path: server/data/psychology.db
+
+presets:
+  # Generated clients (CharacterPreset with session_mode "client").
+  dir: server/data/psych_clients
+
+scenarios:
+  dir: server/data/psych_scenarios
+
+vocabulary:
+  enabled: false
+
+psychology:
+  # Default problem list; the psychologist tunes it later (decision 11).
+  topics:
+    - конфликт с родителями
+    - отношения с партнёром, ревность, измена
+    - развод и его последствия
+    - деньги и финансовые блоки
+    - поиск предназначения, «не знаю, чем заниматься»
+    - выгорание на работе
+    - одиночество, трудно заводить близкие отношения
+    - неуверенность в себе, страх оценки
+    - тревога о будущем
+    - отношения с детьми-подростками
+    - потеря близкого человека
+    - здоровье и самочувствие на фоне стресса
+  # Random per client and fixed in its card (decision 12).
+  openness:
+    - open
+    - guarded
+    - closed
+    - avoiding
+    - testing
+  age_min: 22
+  age_max: 62
+  # Soft end (decision 14): the client starts wrapping up wrap_up_minutes
+  # before the end, says goodbye after the next consultant turn at the end.
+  session_minutes: 45
+  wrap_up_minutes: 5
+  # XTTS v2 built-in speakers, picked by the client's gender (taken as-is,
+  # voice tuning later).
+  voices:
+    female: [Ana Florence, Daisy Studious, Sofia Hellen, Tammie Ema]
+    male: [Damien Black, Viktor Eka, Andrew Chipper]

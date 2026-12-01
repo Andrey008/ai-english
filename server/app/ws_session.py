@@ -68,6 +68,14 @@ Server -> Client:
   "finished"}` when the current question changes; `{"type":
   "interview_finished"}` after the closing line has played — the server
   then ends the session itself (`session_ended` follows).
+- Psychology clients only (EPIC-11, `session_mode: "client"`):
+  `session_ready` gets `"consultation": {"limit_s", "elapsed_s",
+  "remaining_s", "phase"}` (phase `running` | `wrap_up` | `over`) — the
+  app runs its countdown from it; `{"type": "consultation_time", ...same
+  fields}` when the phase changes (on the consultant's next turn). Nothing
+  is cut: the client is told to wrap up / say goodbye. In psychology mode
+  a `session_start` without a known client `character_id` gets `error` +
+  close 4404 (no English default character).
 - `{"type": "bookmark_saved"}` — reply to a client `bookmark`.
 - `{"type": "error", "message": "..."}` — non-fatal unless followed by close.
 - `{"type": "session_ended"}`
@@ -93,6 +101,8 @@ from app.config import resolve_repo_path
 from app.interview.builder import InterviewUnavailable, build_interview, interview_options, state_from_rows
 from app.interview.prompts import render_interviewer_prompt
 from app.interview.session import InterviewState
+from app.psychology.prompts import render_client_prompt
+from app.psychology.timer import ConsultationTimer
 from app.conversation_engine import ConversationEngineError, split_sentences
 from app.persona import (
     DEFAULT_ENGLISH_LEVEL,
@@ -105,7 +115,7 @@ from app.persona import (
 )
 from app.session_registry import SessionConflictError
 from app.stt_service import NOISE_PHRASES, STTServiceError, phrase_key
-from app.tts_service import TTSServiceError, speakable_text
+from app.tts_service import TTSServiceError, speakable_text, without_stage_directions
 from app.turn_detection import looks_incomplete
 from app.vad_service import TurnSegmenter
 
@@ -117,7 +127,12 @@ INBOUND_GAP_LOG_S = 2.0
 PCM_BYTES_PER_SECOND = 32000  # 16kHz * 16-bit mono
 # Network transit + client AudioTrack buffering on top of the pure audio
 # duration, before the phone is actually silent again.
-PLAYBACK_TAIL_MARGIN_S = 0.4
+PLAYBACK_TAIL_MARGIN_S = 0.65  # 0.4 + the client's 250ms reply pre-roll (AudioPlayback.PREROLL_MS)
+# With less audio than this left to play mid-reply, the next sentence is
+# spoken clause by clause instead of after its full stop: an LLM sentence
+# of 20+ words takes ~2s to generate + ~1s to synthesize, longer than a
+# short opener like "That's fantastic, Pat!" plays (2026-11-24 session).
+EARLY_SPLIT_SLACK_S = 1.5
 # whisper.cpp's non-speech markers ("[BLANK_AUDIO]", "(music)", ...).
 NON_SPEECH_MARKER = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*")
 
@@ -142,10 +157,11 @@ PREPARE_SILENT_S = 0.5
 PREPARE_MAX_S = 90.0
 
 
-def _save_debug_audio(session_id: str, pcm: bytes) -> str | None:
+def _save_debug_audio(session_id: str, pcm: bytes, kind: str = "") -> str | None:
     try:
         DEBUG_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-        path = DEBUG_AUDIO_DIR / f"{session_id[:8]}_{time.strftime('%H%M%S')}_{len(pcm) // 32}ms.wav"
+        tag = f"_{kind}" if kind else ""
+        path = DEBUG_AUDIO_DIR / f"{session_id[:8]}{tag}_{time.strftime('%H%M%S')}_{len(pcm) // 32}ms.wav"
         path.write_bytes(pcm16_to_wav_bytes(pcm))
         return str(path)
     except OSError:
@@ -161,9 +177,31 @@ class PlaybackClock:
 
     def __init__(self) -> None:
         self._until = 0.0
+        self._in_reply = False
+        self.gaps: list[float] = []
+        # `tts.save_replies`: the exact PCM sent for the current reply.
+        self.kept: bytearray | None = None
+
+    def begin_reply(self) -> None:
+        """Start counting playback gaps: audio that arrives after the
+        phone ran out of queued audio mid-reply (server-side estimate —
+        network jitter not included)."""
+        self._in_reply = False
+        self.gaps = []
+        if self.kept is not None:
+            self.kept = bytearray()
+
+    def running_low(self) -> bool:
+        """Mid-reply and less than EARLY_SPLIT_SLACK_S of audio still
+        queued on the phone."""
+        return self._in_reply and self._until - time.monotonic() < EARLY_SPLIT_SLACK_S
 
     def add(self, pcm_bytes: int) -> None:
-        self._until = max(self._until, time.monotonic()) + pcm_bytes / PCM_BYTES_PER_SECOND
+        now = time.monotonic()
+        if self._in_reply and now > self._until + 0.05:
+            self.gaps.append(round(now - self._until, 2))
+        self._in_reply = True
+        self._until = max(self._until, now) + pcm_bytes / PCM_BYTES_PER_SECOND
 
     async def wait_drained(self) -> None:
         remaining = self._until + PLAYBACK_TAIL_MARGIN_S - time.monotonic()
@@ -183,6 +221,10 @@ def compose_system_prompt(
 ) -> str:
     """Persona (or the default one) + scenario addendum + English level +
     memory of past sessions, in that order."""
+    if preset is not None and preset.session_mode == "client" and preset.client_card is not None:
+        # EPIC-11: a psychologist's client — Russian, reactive, its own
+        # memory framing; no proactive contract, scenario or English level.
+        return preset.system_prompt_override or render_client_prompt(preset.client_card, memory_summary)
     if preset is not None and preset.session_mode == "interview":
         # EPIC-10: no proactive contract, no scenario, no memory — the
         # interviewer has its own template (app/interview/prompts.py).
@@ -281,6 +323,12 @@ async def handle_ws_session(websocket: WebSocket) -> None:
             if preset is None:
                 logger.warning("ws_unknown_character_id", extra={"character_id": character_id})
 
+        if getattr(app.state, "mode", "english") == "psychology" and (preset is None or preset.session_mode != "client"):
+            # Never fall back to the default English character here (ADR-0019).
+            registry.end(session_id)
+            await websocket.send_json({"type": "error", "message": "psychology mode: unknown client"})
+            await websocket.close(code=4404)
+            return
         is_interview = preset is not None and preset.session_mode == "interview"
         scenario_id = None if is_interview else (row.get("scenario_id") if resumed else first.get("scenario_id"))
         if scenario_id:
@@ -373,6 +421,13 @@ async def handle_ws_session(websocket: WebSocket) -> None:
     }
     if interview is not None:
         ready["interview"] = _interview_progress(interview)
+    timer = None
+    if preset is not None and preset.session_mode == "client":
+        # A reconnect continues the same visit's clock; a new or resumed
+        # session is a new visit.
+        started = _parse_ts(session_row.get("started_at")) if claim.is_reconnect and session_row else None
+        timer = ConsultationTimer(app.state.config.get("psychology") or {}, started_at=started)
+        ready["consultation"] = timer.status()
     await websocket.send_json(ready)
 
     segmenter = TurnSegmenter(app.state.config)
@@ -380,6 +435,8 @@ async def handle_ws_session(websocket: WebSocket) -> None:
     clean_end = False
     turn_task: asyncio.Task | None = None
     clock = PlaybackClock()
+    if app.state.config["tts"].get("save_replies", False):
+        clock.kept = bytearray()
 
     # Smart turn (`turn_detection.py`): a VAD pause doesn't end the turn
     # by itself — the utterance is transcribed first, and if it looks
@@ -454,7 +511,7 @@ async def handle_ws_session(websocket: WebSocket) -> None:
             await _handle_turn(
                 websocket, session_id, utterance,
                 conversation_engine, stt_service, tts_service, db,
-                voice_id, clock, transcript=transcript, held=held, interview=interview,
+                voice_id, clock, transcript=transcript, held=held, interview=interview, timer=timer,
             )
             # The turn task stays alive (so mic audio keeps being
             # dropped) until the phone has actually finished speaking.
@@ -594,6 +651,14 @@ async def handle_ws_session(websocket: WebSocket) -> None:
             logger.info("ws_session_released_for_reconnect", extra={"session_id": session_id})
 
 
+def _parse_ts(value: str | None) -> datetime | None:
+    try:
+        ts = datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+    return ts.replace(tzinfo=timezone.utc) if ts is not None and ts.tzinfo is None else ts
+
+
 def _level(stored: str | None) -> str:
     return stored if stored in ENGLISH_LEVELS else DEFAULT_ENGLISH_LEVEL
 
@@ -625,6 +690,10 @@ async def _after_session(
             await vocabulary.enrich_pending()  # words typed in by hand meanwhile
         except Exception:
             logger.exception("vocabulary_scan_error", extra={"session_id": session_id})
+    # TODO(EPIC-11 review): psychology sessions get no review yet — only the
+    # transcript (GET /conversations/{id}). Later: a review against the
+    # psychologist's own rubric, and a decision whether it may leave the
+    # machine (Claude gateway) — see EPIC-11 decision 3.
     try:
         if preset is not None and preset.memory_enabled:
             await app.state.character_memory_service.update_after_session(
@@ -692,6 +761,8 @@ async def _speak_sentence(
             sent_bytes += len(pcm_chunk)
             if clock is not None:
                 clock.add(len(pcm_chunk))
+                if clock.kept is not None:
+                    clock.kept += pcm_chunk
             if first_audio_at is None:
                 first_audio_at = time.monotonic()
     except TTSServiceError as exc:
@@ -732,6 +803,7 @@ async def _handle_turn(
     websocket, session_id, utterance_pcm, conversation_engine, stt_service, tts_service, db,
     voice_id=None, clock: PlaybackClock | None = None,
     transcript: str | None = None, held: bool = False, interview: InterviewState | None = None,
+    timer: ConsultationTimer | None = None,
 ) -> None:
     """`transcript` is passed in when the smart-turn decision already ran
     STT on this utterance; timings are then relative to the decision,
@@ -758,6 +830,8 @@ async def _handle_turn(
     await websocket.send_json({"type": "session_state", "state": "speaking"})
     t_stt = time.monotonic()
     t_first_sentence = t_first_audio = None
+    if clock is not None:
+        clock.begin_reply()
 
     if plan is not None and plan.kind == "scripted":
         # Interview: skip / repeat, or "okay" + next question — no LLM.
@@ -774,6 +848,11 @@ async def _handle_turn(
         return
 
     llm_text = plan.llm_text if plan is not None else transcript
+    if timer is not None and (hint := timer.take_hint()):
+        # Hidden from the transcript; only the client's LLM sees it.
+        llm_text = f"{llm_text}\n\n{hint}"
+        await websocket.send_json({"type": "consultation_time", **timer.status()})
+        logger.info("consultation_time_hint", extra={"session_id": session_id, **timer.status()})
     model_reply: list[str] = []
 
     def reply_suffix(reply: str) -> str | None:
@@ -782,10 +861,12 @@ async def _handle_turn(
 
     try:
         sentence_index = 0
+        early_clauses = 0
         reply_bytes = 0
         full_reply = ""
         async for event in conversation_engine.generate_reply(
-            session_id, llm_text, reply_suffix=reply_suffix if plan is not None else None
+            session_id, llm_text, reply_suffix=reply_suffix if plan is not None else None,
+            split_early=clock.running_low if clock is not None else None,
         ):
             if event["type"] in ("done", "cancelled"):
                 full_reply = event.get("full_text", "")
@@ -793,10 +874,13 @@ async def _handle_turn(
             if event["type"] != "sentence":
                 continue
             spoken = speakable_text(event["text"])
+            if timer is not None:  # a psychology client
+                spoken = without_stage_directions(spoken)
             if not spoken:
                 continue  # e.g. a sentence that was only emoji
             if t_first_sentence is None:
                 t_first_sentence = time.monotonic()
+            early_clauses += bool(event.get("clause"))
             sent_at, sent = await _speak_sentence(
                 websocket, tts_service, session_id, spoken, sentence_index, voice_id, clock
             )
@@ -826,6 +910,10 @@ async def _handle_turn(
                 "sentences": sentence_index,
                 "user_words": len(transcript.split()),
                 "reply_words": len(full_reply.split()),
+                "playback_gaps_s": clock.gaps if clock is not None else None,
+                "reply_audio_path": _save_debug_audio(session_id, bytes(clock.kept), "reply")
+                if clock is not None and clock.kept else None,
+                "early_clauses": early_clauses,
                 **({"interview_index": interview.index, "interview_command": plan.command,
                     "followups_used": interview.followups_used} if plan is not None else {}),
             },

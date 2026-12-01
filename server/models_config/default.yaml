@@ -5,6 +5,12 @@
 #   AI_ENGLISH__LLM__MODEL=gemma2:27b
 # or point at a whole different file with AI_ENGLISH_CONFIG_FILE=/path/to.yaml
 
+# Product mode (EPIC-11, ADR-0019): english | psychology. Psychology mode
+# lives in models_config/psychology.yaml, which extends this file; start the
+# server with AI_ENGLISH_CONFIG_FILE=models_config/psychology.yaml (the
+# menu-bar app does it for you).
+mode: english
+
 stt:
   engine: whisper_cpp        # whisper.cpp + Core ML
   model: large-v3-turbo
@@ -80,6 +86,10 @@ tts:
     model_path: models/kokoro/kokoro-v1.0.onnx
     voices_path: models/kokoro/voices-v1.0.bin
     speed: 1.0
+  # Save each reply's audio exactly as sent to the phone (server/data/
+  # debug_audio/*_reply_*.wav), to tell server-side from phone-side
+  # artifacts (2026-11-28: words "crumpled" on the phone).
+  save_replies: false
 
 vad:
   engine: silero
@@ -108,6 +118,9 @@ security:
   auth_required: true
   # FastAPI's /docs and /openapi.json.
   api_docs: false
+  # Where device tokens live (scripts/devices.py). Unset = persistence.db_path.
+  # Psychology mode points it at the English DB so one token works in both.
+  # auth_db_path: server/data/ai_english.db
 
 persistence:
   # Relative to repo root, same convention as stt/tts paths above.

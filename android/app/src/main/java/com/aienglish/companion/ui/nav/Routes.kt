@@ -39,4 +39,11 @@ object Routes {
     const val Stats = "stats"
 
     const val Settings = "settings"
+
+    // Psychology mode (EPIC-11, PsychNavHost). Its tabs: [Clients],
+    // [Conversations] (as "Сессии") and [Settings].
+    const val Clients = "clients"
+    const val ClientDetail = "client/{clientId}"
+
+    fun clientDetail(clientId: String): String = "client/$clientId"
 }

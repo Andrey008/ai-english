@@ -205,6 +205,21 @@ class Database:
         row = await cursor.fetchone()
         return dict(row) if row else None
 
+    async def session_counts_by_character(self) -> dict[str, dict]:
+        """character_id -> {sessions, finished, last_started_at} (EPIC-11:
+        a client's card unlocks after its first finished session)."""
+        async with self._conn.execute(
+            """
+            SELECT character_id, COUNT(*) AS sessions,
+                   SUM(CASE WHEN ended_at IS NOT NULL THEN 1 ELSE 0 END) AS finished,
+                   MAX(started_at) AS last_started_at
+            FROM sessions WHERE character_id IS NOT NULL GROUP BY character_id
+            """
+        ) as cur:
+            return {row["character_id"]: {"sessions": row["sessions"], "finished": row["finished"] or 0,
+                                          "last_started_at": row["last_started_at"]}
+                    for row in await cur.fetchall()}
+
     async def get_character_memory(self, character_id: str) -> dict | None:
         assert self._conn is not None
         cursor = await self._conn.execute(

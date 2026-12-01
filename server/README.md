@@ -138,6 +138,36 @@ API: `GET /vocabulary?status=new|added|dismissed`, `PATCH
 bumps `times_seen` and keeps its status. Words survive deleting the
 conversation. Off: `vocabulary.enabled: false`.
 
+## Psychology mode (EPIC-11, ADR-0019)
+
+A second product mode on the same code: the AI plays a generated *client*
+of a psychologist and the user consults, by voice, in Russian. One mode
+runs at a time; English mode is unchanged.
+
+- Run: `AI_ENGLISH_CONFIG_FILE=models_config/psychology.yaml uv run uvicorn
+  app.main:app --host 0.0.0.0 --port 8000`, or pick **Mode → Психология**
+  in the menu-bar app (it restarts the server; refused mid-conversation).
+- `models_config/psychology.yaml` extends `default.yaml` (`extends:`, deep
+  merge). Own DB `server/data/psychology.db` and client dir
+  `server/data/psych_clients/` (both gitignored); device tokens are still
+  read from the English DB (`security.auth_db_path`), so one token works in
+  both modes and `scripts/devices.py` needs no flag.
+- Needs: XTTS v2 (`xtts` dependency group, model downloaded by coqui on
+  first use into `~/Library/Application Support/tts`) and the Piper
+  fallback voice `poc/voices/ru_RU-irina-medium.onnx` (rhasspy/piper-voices
+  on HuggingFace) — without it the server doesn't start.
+- `POST /clients` makes a client (~15-20 s); `GET /clients`,
+  `GET/DELETE /clients/{id}`. Only name/age/gender until the client's first
+  finished session, then the whole card. `/characters` and `/vocabulary`
+  are 404 in this mode. Topics, openness levels, age range, session length
+  and XTTS voices: the `psychology:` block of the config.
+- Session: ~45 min with a soft end (`consultation` in `session_ready`,
+  `consultation_time` events, see `ws_session.py`). No review yet — only the
+  transcript (`GET /conversations/{id}`).
+- Live checks: `scripts/psych_client_check.py` (client role, no server
+  needed, Ollama only) and `scripts/psych_e2e_check.py` (against a running
+  psychology server).
+
 ## Tests
 
 ```

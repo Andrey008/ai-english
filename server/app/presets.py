@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from app.config import resolve_repo_path
 from app.persona import DEFAULT_ROLE_DESCRIPTION
+from app.psychology.card import ClientCard
 
 DEFAULT_CHARACTER_ID = "alex_default"
 
@@ -41,7 +42,9 @@ class CharacterPreset(BaseModel):
     memory_enabled: bool = True
     # EPIC-10 / ADR-0016 §6: "interview" runs the prep-base interview
     # (app/interview/); every other character stays "conversation".
-    session_mode: Literal["conversation", "interview"] = "conversation"
+    session_mode: Literal["conversation", "interview", "client"] = "conversation"
+    # EPIC-11: a generated psychology client (session_mode "client").
+    client_card: ClientCard | None = None
 
 
 class PresetError(RuntimeError):

@@ -17,11 +17,27 @@ from typing import Any, AsyncIterator
 
 import ollama
 
+from app.config import app_mode
+
 from app.persona import DEFAULT_SYSTEM_PROMPT
 
 logger = logging.getLogger("ai_english.conversation")
 
 SENTENCE_END = re.compile(r"[.!?]+[\"')\]]?\s")
+# Where a long sentence may be cut for TTS when audio is about to run out
+# (`split_early`): after a comma/semicolon/colon/dash, with enough words
+# before it that the piece still sounds like a phrase.
+CLAUSE_END = re.compile(r"(?:[,;:]|\s[—–-])\s")
+CLAUSE_MIN_WORDS = 5
+
+
+def early_clause(buf: str) -> int | None:
+    """End offset of the first clause in `buf` long enough to speak on its
+    own, or None."""
+    for match in CLAUSE_END.finditer(buf):
+        if len(buf[: match.end()].split()) >= CLAUSE_MIN_WORDS:
+            return match.end()
+    return None
 
 
 def split_sentences(text: str) -> list[str]:
@@ -107,6 +123,15 @@ class ConversationEngine:
         self._pending_summaries: dict[str, tuple[str, int]] = {}
         self._reply_prewarm = bool(config["llm"].get("reply_prewarm", True))
         self._reply_prewarm_tasks: dict[str, asyncio.Task] = {}
+        # Hard cap on spoken sentences per reply (EPIC-11: a client must not
+        # monologue; the spike saw 3-paragraph replies). 0 = no cap.
+        self._max_sentences = int(config["llm"].get("max_reply_sentences") or 0)
+        if app_mode(config) == "psychology":
+            from app.psychology.prompts import WRAP_UP_TITLE, WRAP_UP_WITH_NOTES
+
+            self._wrap_up_prompts = (WRAP_UP_TITLE, WRAP_UP_WITH_NOTES)
+        else:
+            self._wrap_up_prompts = (_WRAP_UP_TITLE, _WRAP_UP_WITH_NOTES)
 
     async def check_ready(self) -> None:
         """Fail fast at server startup if Ollama is unreachable or the
@@ -262,7 +287,7 @@ class ConversationEngine:
             resp = await self._client.chat(
                 model=self._model, keep_alive=self._keep_alive,
                 messages=messages + [
-                    {"role": "user", "content": _WRAP_UP_WITH_NOTES if with_notes else _WRAP_UP_TITLE}
+                    {"role": "user", "content": self._wrap_up_prompts[1] if with_notes else self._wrap_up_prompts[0]}
                 ],
                 stream=False,
                 think=False,
@@ -362,7 +387,8 @@ class ConversationEngine:
         logger.info("conversation_session_ended", extra={"session_id": session_id})
 
     async def generate_reply(
-        self, session_id: str, user_text: str, reply_suffix: Callable[[str], str | None] | None = None
+        self, session_id: str, user_text: str, reply_suffix: Callable[[str], str | None] | None = None,
+        split_early: Callable[[], bool] | None = None,
     ) -> AsyncIterator[dict]:
         """Yields {"type": "sentence", "text": ...} as sentences complete,
         then a final {"type": "done", "full_text": ...}. Raises
@@ -373,6 +399,12 @@ class ConversationEngine:
         question, verbatim. It is yielded as more sentences and stored as
         part of the same assistant message, so the history (and the reply
         prewarm) matches exactly what was spoken.
+
+        `split_early` is asked while a sentence is still incomplete; True
+        (the client is about to run out of audio) yields the sentence's
+        first clause as its own "sentence" event, so TTS can start on it
+        instead of waiting for the full stop. Pieces don't count towards
+        `max_reply_sentences`.
         """
         await self._cancel_reply_prewarm(session_id)
         await self._defer_compaction(session_id)
@@ -395,6 +427,9 @@ class ConversationEngine:
         buf = ""
         full_reply = ""
         cancelled = False
+        spoken: list[str] = []
+        sentences_done = 0
+        capped = False
         try:
             async for chunk in stream:
                 if cancel_event.is_set():
@@ -407,9 +442,26 @@ class ConversationEngine:
                 while match:
                     sentence = buf[: match.end()].strip()
                     if sentence:
+                        spoken.append(sentence)
+                        sentences_done += 1
                         yield {"type": "sentence", "text": sentence}
                     buf = buf[match.end():]
                     match = SENTENCE_END.search(buf)
+                    if self._max_sentences and sentences_done >= self._max_sentences:
+                        capped = True
+                        break
+                if not capped and split_early is not None and (cut := early_clause(buf)) and split_early():
+                    clause = buf[:cut].strip()
+                    spoken.append(clause)
+                    yield {"type": "sentence", "text": clause, "clause": True}
+                    buf = buf[cut:]
+                if capped:
+                    # History keeps only what was said, so the next turn
+                    # (and the reply prewarm) match the audio exactly.
+                    full_reply, buf = " ".join(spoken), ""
+                    logger.info("conversation_reply_capped", extra={"session_id": session_id,
+                                                                    "sentences": len(spoken)})
+                    break
         except (ollama.ResponseError, ConnectionError, OSError) as exc:
             raise ConversationEngineError(f"Ollama stream failed: {exc}") from exc
         finally:
